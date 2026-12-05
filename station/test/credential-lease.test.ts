@@ -135,7 +135,7 @@ describe("CredentialLease contract", () => {
 });
 
 describe("DriverCapabilities contract", () => {
-  test("structurally matches actual driver implementations across all 11 runtimes", () => {
+  test("structurally matches actual driver implementations across all 12 runtimes", () => {
     const driverFiles: Record<RuntimeKind, string> = {
       claude: "claude.ts",
       codex: "codex.ts",
@@ -148,6 +148,7 @@ describe("DriverCapabilities contract", () => {
       pi: "pi.ts",
       copilot: "copilot.ts",
       kiro: "kiro.ts",
+      codebuddy: "codebuddy.ts",
     };
 
     for (const kind of RUNTIME_KINDS) {

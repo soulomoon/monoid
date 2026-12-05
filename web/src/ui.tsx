@@ -23,6 +23,8 @@ export function MobileBack({ to, label }: { to: string; label: string }) {
 
 /** A runtime's mark (brands.tsx), as the app's rows and headings place it (cloud/settings.css.ts finds it by its class). */
 export function RuntimeLogo({ runtime, size = 16 }: { runtime: RuntimeKind; size?: number }) {
+  // CodeBuddy has no mark in @stillfail/ui, where an unknown runtime would be drawn as Codex's.
+  if (runtime === "codebuddy") return null;
   return <RuntimeMark runtime={runtime} size={size} className={css.runtimeLogo} />;
 }
 

@@ -361,6 +361,7 @@ export const DRIVER_CAPABILITIES: Readonly<Record<RuntimeKind, DriverCapabilitie
   pi: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
   copilot: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
   kiro: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  codebuddy: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
 };
 
 export function driverCapabilities(runtime: RuntimeKind): DriverCapabilities {
