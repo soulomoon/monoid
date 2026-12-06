@@ -39,7 +39,7 @@ import {
 } from "../src/tofu.ts";
 import { hex } from "../src/util.ts";
 import { TAG, type BoxCert, type Item, type Vault, boxPublic, fromWords, keyContext, openSeal, recoveryPair, sealWith, sign as signVaultRecord, signedOk, toWords } from "../src/vault/crypto.ts";
-import { Vaults, clearAccountPreReg, readStation, spread as spreadVault, vaultsView } from "../src/views/vault.ts";
+import { Vaults, clearAccountPreReg, lastBoxAtAs, readStation, spread as spreadVault, vaultsView } from "../src/views/vault.ts";
 
 const WS = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
 const ALICE = "sub-alice";
@@ -6261,7 +6261,7 @@ test("TOFU R16 invariants: old-client rekey epoch mismatch detected & healed, la
     assert.ok(p1CertCaptured !== null);
     const p1At = (p1CertCaptured as BoxCert).at;
     // Snapshot the ACTUAL persisted host storage written by `nextBoxCertAt` right before P1 was sent (no manual seeding!).
-    const boxAtKey5 = `vault-box-at-${hex(new TextEncoder().encode("ws"))}-${hex(new TextEncoder().encode(mesh5.deviceId()))}-${hex(new TextEncoder().encode("s1"))}`;
+    const boxAtKey5 = lastBoxAtAs("ws", mesh5.deviceId(), "s1");
     const p1StorageSnap = new Map(Array.from(dev5.host.storage.entries(), ([k, v]) => [k, v.slice()]));
     const p1SecureSnap = new Map(Array.from(dev5.host.secure.entries(), ([k, v]) => [k, { ...v, value: v.value.slice() }]));
     assert.equal(

@@ -7,7 +7,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { Effect } from "effect";
 import { STORAGE_KEY } from "../src/accounts.ts";
 import { conformTy } from "../src/conform.ts";
-import { CoreError } from "../src/error.ts";
+import { CoreError, HostError } from "../src/error.ts";
 import { type Entry, Signer, entryHash, next } from "../src/lock.ts";
 import { bodyHash, wsTag } from "../src/lock-moved.ts";
 import { PERSONAL_KEY, crypto as personCrypto } from "../src/personal-lock.ts";
@@ -18,7 +18,7 @@ import {
   rulesCrypto, saveContext, sealWith, sign, signedOk,
 } from "../src/vault/crypto.ts";
 import {
-  BOX_KEY, askAnswers, handoverForApproved, needsBoxForHandover, pairBoxCerts, takeHanded, vaultAsks, vaultCome, vaultsView, waitingAs,
+  BOX_KEY, askAnswers, handoverForApproved, lastBoxAtAs, needsBoxForHandover, pairBoxCerts, takeHanded, vaultAsks, vaultCome, vaultsView, waitingAs,
 } from "../src/views/vault.ts";
 import { signerKnown, stateOf } from "../src/views/lock.ts";
 import { account, call, subscribe } from "./helpers.ts";
@@ -1277,6 +1277,101 @@ test("R4 (Astra P1-1/P1-2/P1-5/P1-7): colliding members converge without seq osc
     assert.equal(paired1.certs.ws!.at, legacyAt + 1, "pairBoxCerts must respect legacy pre-sub-scoped watermark under clock rollback");
     const paired2 = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, pairDev, pairSigner, ["alice"], ["ws"]));
     assert.equal(paired2.certs.ws!.at, legacyAt + 2, "subsequent pairBoxCerts must advance monotonically via shared in-memory watermark");
+
+    // Regression (Android 0.1.12942 ENAMETOOLONG): `lastBoxAtAs` MUST stay fixed-length (79 bytes) and match the
+    // cross-core SHA-256 vector even for 26-byte ULID workspaces, 64-byte hex devices, and long Google/Apple subs
+    // (>= 27 bytes) whose unhashed key + `.partial` exceeded POSIX NAME_MAX (255 bytes).
+    assert.equal(
+      lastBoxAtAs("w", "d", "s"),
+      "vault-box-at-h-65b6195d7c4220cade3e03400973c165d8d395f22f8b0c545a57f7ec1b658c33",
+      "lastBoxAtAs(w, d, s) must match canonical SHA-256 vector",
+    );
+    assert.equal(
+      lastBoxAtAs("w", "d"),
+      "vault-box-at-h-2f4d2bdcf3a5af18fa41fccbb843f0fcb775b6bd5dbe02231dcdae0ed5a52a23",
+      "lastBoxAtAs(w, d) must match canonical SHA-256 vector",
+    );
+    const longWs = "01M3HNG540559HJG7H4RCWW0TE";
+    const longDev = "a".repeat(64);
+    const longSub = "google:102345678901234567890";
+    assert.equal(
+      lastBoxAtAs(longWs, longDev, longSub),
+      "vault-box-at-h-aafa81b00fef8c63c827481cdb95a2620eaae44d268d616f207b9b5ccdf368d8",
+      "lastBoxAtAs must hash long (ws, device, sub) to fixed 79-byte key",
+    );
+    assert.equal(
+      lastBoxAtAs("w", "d", "用户-α"),
+      "vault-box-at-h-d45ad7a3b23bf6eade74b22f2c5d296744ef27cd639de2703c34c810a1ef889a",
+      "lastBoxAtAs must match UTF-8 byte-length vector for non-ASCII inputs",
+    );
+    assert.equal(lastBoxAtAs(longWs, longDev, longSub).length, 79);
+
+    // Simulate POSIX NAME_MAX = 255 (with `fs_ops.rs` `.partial` +8B -> max 247B raw key) and verify:
+    // (1) long `sub` succeeds without ENAMETOOLONG while respecting pre-sub-scoped legacy floor;
+    // (2) legacy per-sub key (<= 247B) migration floor is preserved;
+    // (3) ENAMETOOLONG on tighter-FS legacy fallback (e.g. fscrypt/Windows) is treated as absent;
+    // (4) real EIO on legacy fallback or primary key still fails closed.
+    const origGet = alice.host.storageGet.bind(alice.host);
+    const origSet = alice.host.storageSet.bind(alice.host);
+    let maxKeyLen = 247;
+    let failLegacyEioKey: string | null = null;
+    alice.host.storageGet = (key: string) => {
+      if (key.length > maxKeyLen) return Effect.fail(new HostError("File name too long (os error 36)"));
+      if (failLegacyEioKey !== null && key === failLegacyEioKey) return Effect.fail(new HostError("EIO: disk read error"));
+      return origGet(key);
+    };
+    alice.host.storageSet = (key: string, value: Uint8Array) => {
+      if (key.length > maxKeyLen) return Effect.fail(new HostError("File name too long (os error 36)"));
+      return origSet(key, value);
+    };
+    try {
+      const longAtFloor = Math.floor(alice.host.time.now() / 1000) + 5000;
+      alice.host.storage.set(`vault-box-at-${hex(utf8(longWs))}-${hex(utf8(longDev))}`, utf8(String(longAtFloor)));
+      const longPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, longDev, pairSigner, [longSub], [longWs]));
+      assert.equal(longPaired.certs[longWs]!.at, longAtFloor + 1, "long sub must succeed under NAME_MAX=255 and keep pre-sub legacy floor");
+      assert.equal(
+        new TextDecoder().decode(alice.host.storage.get(lastBoxAtAs(longWs, longDev, longSub)) ?? new Uint8Array()),
+        String(longAtFloor + 1),
+        "long sub watermark must persist under fixed-length hashed key",
+      );
+
+      // Legacy per-sub key migration (when key fits <= 247B)
+      const shortDev = "b".repeat(64);
+      const shortSub = "u1";
+      const subLegacyAt = Math.floor(alice.host.time.now() / 1000) + 6000;
+      alice.host.storage.set(`vault-box-at-${hex(utf8(longWs))}-${hex(utf8(shortDev))}-${hex(utf8(shortSub))}`, utf8(String(subLegacyAt)));
+      const shortPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, shortDev, pairSigner, [shortSub], [longWs]));
+      assert.equal(shortPaired.certs[longWs]!.at, subLegacyAt + 1, "legacy per-sub watermark must migrate monotonically");
+
+      // Tighter FS limit (e.g. Android fscrypt / Windows MAX_PATH) causing ENAMETOOLONG on legacy key <= 247B: treated as absent.
+      const tightDev = "c".repeat(64);
+      maxKeyLen = 150;
+      const tightPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, tightDev, pairSigner, ["tight-sub"], [longWs]));
+      assert.ok(tightPaired.certs[longWs]!.at > 0, "ENAMETOOLONG on legacy fallback must not block box cert issuance");
+
+      // Non-POSIX host (e.g. Web IndexedDB) that previously stored a >247B legacy per-sub key MUST preserve its floor.
+      const idbDev = "e".repeat(64);
+      const idbAt = Math.floor(alice.host.time.now() / 1000) + 7000;
+      const idbLegacyKey = `vault-box-at-${hex(utf8(longWs))}-${hex(utf8(idbDev))}-${hex(utf8(longSub))}`;
+      assert.ok(idbLegacyKey.length > 247, "precondition: IndexedDB legacy per-sub key exceeds 247B");
+      maxKeyLen = Number.MAX_SAFE_INTEGER;
+      alice.host.storage.set(idbLegacyKey, utf8(String(idbAt)));
+      const idbPaired = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, idbDev, pairSigner, [longSub], [longWs]));
+      assert.equal(idbPaired.certs[longWs]!.at, idbAt + 1, "IndexedDB host must migrate >247B legacy per-sub watermark");
+
+      // Real EIO on legacy fallback MUST still fail closed (never silently ignore non-ENAMETOOLONG storage failures).
+      maxKeyLen = 247;
+      const eioDev = "d".repeat(64);
+      failLegacyEioKey = `vault-box-at-${hex(utf8(longWs))}-${hex(utf8(eioDev))}-${hex(utf8("eio-sub"))}`;
+      await assert.rejects(
+        () => alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, eioDev, pairSigner, ["eio-sub"], [longWs])),
+        (err: unknown) => err instanceof CoreError && err.code === "host" && String(err.cause ?? "").includes("EIO: disk read error"),
+        "non-ENAMETOOLONG EIO on legacy fallback must still fail closed",
+      );
+    } finally {
+      alice.host.storageGet = origGet;
+      alice.host.storageSet = origSet;
+    }
 
     // R8 P1-1: moved-workspace `inForce.extraDevices` stores flat `LockDevice` rows (`{ id, sub, label, ... }`).
     // Verify `deviceLabelOf` resolves Bob's label without throwing TypeError in BOTH `VaultsView` and `LockPromptsView`!

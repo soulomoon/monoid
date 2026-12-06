@@ -91,7 +91,7 @@ import type { AuthBoundary, Topic } from "../protocol.ts";
 import { StationAddr } from "../station/addr.ts";
 import { Priority } from "../sync/scheduler.ts";
 import type { SpanContext } from "../trace.ts";
-import { get, hex, isObject, utf8 } from "../util.ts";
+import { get, hex, isObject, sha256, utf8 } from "../util.ts";
 import {
   type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type DiscoverableVault, type Grant, type Item, type JoinAsk, type JoinDismiss, type KeyAsk, type Listing, type Plain, type Request, type Save, type Scope, type Vault,
   SCOPES, TAG, allows, askOk, askOwners, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, joinAskOk, joinDismissOk, keyContext, openSeal, recoveryNextKey, recoveryPair, recoverySignPair, recoveryWsTag, saveContext, rulesCrypto, sealWith, sign, signPersonRecoveryPub, signPersonSucceed, signedOk, toWords, trySealWith, usableBoxKey,
@@ -1441,10 +1441,27 @@ function verifiedBoxAt(lock: Checked, h: Held, device: string, sub?: string): nu
   return maxAt;
 }
 
-const lastBoxAtAs = (ws: string, device: string, sub?: string): string =>
+const legacyBoxAtAs = (ws: string, device: string, sub?: string): string =>
   sub !== undefined && sub !== ""
     ? `vault-box-at-${hex(utf8(ws))}-${hex(utf8(device))}-${hex(utf8(sub))}`
     : `vault-box-at-${hex(utf8(ws))}-${hex(utf8(device))}`;
+
+/// Fixed-length (79-byte) storage key for per-`(ws, device, sub)` `BoxCert.at` watermarks so long `sub` values
+/// (e.g. Google/Apple/OIDC subs >= 27 bytes) never exceed POSIX `NAME_MAX = 255` or Windows `MAX_PATH`.
+export const lastBoxAtAs = (ws: string, device: string, sub?: string): string => {
+  const w = utf8(ws);
+  const d = utf8(device);
+  const s = sub !== undefined && sub !== "" ? utf8(sub) : null;
+  const scope = s !== null
+    ? `stillfail-vault-box-at/1:${w.length}:${ws}\n${d.length}:${device}\n${s.length}:${sub}`
+    : `stillfail-vault-box-at/1:${w.length}:${ws}\n${d.length}:${device}`;
+  return `vault-box-at-h-${hex(sha256(utf8(scope)))}`;
+};
+
+const isStorageKeyTooLong = (err: unknown): boolean => {
+  const msg = err instanceof Error ? `${err.message} ${err.cause ?? ""}` : String(err);
+  return /file name too long|filename or extension is too long|enametoolong|os error (36|63|206)\b/i.test(msg);
+};
 
 const boxAtLock = (inner: Inner, ws: string, device: string, sub?: string): ReturnType<typeof Semaphore.makeUnsafe> => {
   const key = sub !== undefined && sub !== "" ? `${ws}\0${device}\0${sub}` : `${ws}\0${device}`;
@@ -1455,9 +1472,10 @@ const boxAtLock = (inner: Inner, ws: string, device: string, sub?: string): Retu
 };
 
 /// Shared serialized, crash-durable per-`(ws, device, sub)` `BoxCert.at` allocator used by both `nextBoxCertAt` and
-/// `pairBoxCerts`: acquires `boxAtLock`, reads `lastBoxAtAs(ws, device, sub)` (migrating from the pre-sub-scoped key
-/// once if needed), strictly exceeds `knownPrevAt`, in-memory `lastSignedBoxAt`, and the persisted watermark, fails
-/// closed on storage read/write errors, and persists to `host.storageSet` BEFORE updating RAM or returning `at`.
+/// `pairBoxCerts`: acquires `boxAtLock`, reads `lastBoxAtAs(ws, device, sub)` (migrating once from legacy unhashed
+/// per-sub and pre-sub-scoped keys when they fit on this filesystem), strictly exceeds `knownPrevAt`, in-memory
+/// `lastSignedBoxAt`, and the persisted watermark, fails closed on real storage read/write errors, and persists to
+/// `host.storageSet` BEFORE updating RAM or returning `at`.
 function allocateBoxCertAt(
   inner: Inner,
   ws: string,
@@ -1471,9 +1489,14 @@ function allocateBoxCertAt(
       const storageKey = lastBoxAtAs(ws, device, sub);
       let persisted = -1;
       if (!mem(inner).lastSignedBoxAt.has(k)) {
-        const readWm = (key: string) =>
+        const readWm = (key: string, legacy: boolean) =>
           Effect.gen(function* () {
-            const raw = yield* Effect.mapError(inner.host.storageGet(key), asCoreError);
+            const got = yield* Effect.result(inner.host.storageGet(key));
+            if (got._tag === "Failure") {
+              if (legacy && isStorageKeyTooLong(got.failure)) return -1;
+              return yield* Effect.fail(asCoreError(got.failure));
+            }
+            const raw = got.success;
             if (raw === null) return -1;
             const text = new TextDecoder().decode(raw).trim();
             if (!/^\d+$/.test(text)) return yield* Effect.fail(CoreError.invalid("corrupt box cert watermark"));
@@ -1483,10 +1506,15 @@ function allocateBoxCertAt(
             }
             return parsed;
           });
-        persisted = yield* readWm(storageKey);
-        if (persisted < 0 && sub !== undefined && sub !== "") {
-          // One-time migration floor from pre-sub-scoped watermark key for this account's own local storage.
-          persisted = yield* readWm(lastBoxAtAs(ws, device));
+        persisted = yield* readWm(storageKey, false);
+        if (persisted < 0) {
+          // One-time migration floor from legacy unhashed per-sub and pre-sub-scoped watermark keys.
+          persisted = yield* readWm(legacyBoxAtAs(ws, device, sub), true);
+          if (persisted < 0 && sub !== undefined && sub !== "") {
+            const unscopedHashed = yield* readWm(lastBoxAtAs(ws, device), false);
+            const unscopedLegacy = unscopedHashed >= 0 ? -1 : yield* readWm(legacyBoxAtAs(ws, device), true);
+            persisted = Math.max(unscopedHashed, unscopedLegacy);
+          }
         }
       }
       const prev = Math.max(
